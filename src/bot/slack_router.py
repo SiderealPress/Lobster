@@ -723,6 +723,32 @@ def _send_direct(channel_id: str, text: str, thread_ts: str | None) -> bool:
         return False
 
 
+def _fallback_post_replacing(
+    channel_id: str, placeholder_ts: str, text: str, thread_ts: str | None
+) -> bool:
+    """Post *text* directly after chat.update could not fill *placeholder_ts*.
+
+    Once the real text is in Slack the "..." placeholder is redundant, so it
+    is deleted (best effort) rather than left orphaned above the reply. If the
+    direct post also fails the placeholder is kept -- it is then the only sign
+    in the channel that a reply was attempted.
+    """
+    delivered = _send_direct(channel_id, text, thread_ts)
+    if delivered:
+        try:
+            user_client.chat_delete(channel=channel_id, ts=placeholder_ts)
+            log.info(
+                "Deleted placeholder ts=%s in %s after fallback post",
+                placeholder_ts, channel_id,
+            )
+        except SlackApiError as exc:
+            log.warning(
+                "Could not delete placeholder ts=%s in %s after fallback post: %s",
+                placeholder_ts, channel_id, exc,
+            )
+    return delivered
+
+
 def _update_placeholder(
     channel_id: str, placeholder_ts: str, text: str, thread_ts: str | None
 ) -> bool:
@@ -748,7 +774,7 @@ def _update_placeholder(
             "falling back to postMessage",
             placeholder_ts, channel_id, exc,
         )
-        return _send_direct(channel_id, text, thread_ts)
+        return _fallback_post_replacing(channel_id, placeholder_ts, text, thread_ts)
 
 
 def _send_with_typing_indicator(channel_id: str, text: str, thread_ts: str | None) -> bool:
@@ -796,15 +822,14 @@ def _send_with_typing_indicator(channel_id: str, text: str, thread_ts: str | Non
         # failed to replace it (e.g. msg_too_long) — the real content never
         # reached the channel. Falling back to a direct chat.postMessage,
         # exactly as _update_placeholder does, so the reply is never silently
-        # lost behind a stuck "..." placeholder. This leaves the orphaned
-        # placeholder visible above the real message, which is preferable to
-        # dropping the content entirely.
+        # lost behind a stuck "..." placeholder. Once the fallback post lands,
+        # the placeholder is deleted so no orphaned "..." stays in the channel.
         log.warning(
             "chat.update failed for placeholder ts=%s in %s: %s — "
             "falling back to postMessage so the reply is not lost",
             placeholder_ts, channel_id, exc,
         )
-        return _send_direct(channel_id, text, thread_ts)
+        return _fallback_post_replacing(channel_id, placeholder_ts, text, thread_ts)
 
 
 # Backward-compatible alias -- code that imports OutboxHandler directly still works.
